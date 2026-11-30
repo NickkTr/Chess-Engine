@@ -1,5 +1,5 @@
 {
-    "non_deterministic_moves": true,
+    "non_deterministic_moves": false,
     "temperature_beta": 7.0,
     "score_margin": 0.1,
     "verbose": true

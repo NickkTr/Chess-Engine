@@ -5,6 +5,15 @@ from utils import softmax
 import json
 import os
 import sys
+from enum import Enum
+
+
+
+class StateValueFlag(Enum):
+    EXACT = 0
+    LOWERBOUND = 1
+    UPPERBOUND = 2
+
 
 PIECE_VALUES = {
     chess.PAWN: 1,
@@ -99,7 +108,7 @@ def _side_activity_and_hanging_score(board: chess.Board, side: chess.Color) -> i
     return total_score
 
 
-def evaluate_board_position(board: chess.Board, positive_side: chess.Color, curr_search_depth: int = 0):
+def evaluate_board_position(board: chess.Board, curr_search_depth: int = 0):
     """
     Evaluate a chess position from the perspective of positive_side.
     Returns a large positive or negative score for checkmate.
@@ -112,12 +121,12 @@ def evaluate_board_position(board: chess.Board, positive_side: chess.Color, curr
     This function does not consider positional or mobility factors.
     """
     if board.is_checkmate():
-        own_side_won = (board.turn != positive_side)
+        white_won = (board.turn != chess.WHITE)
 
         # if two paths both give mate, without curr_search_depth minimax would rank them equally.
         # by giving a slightly lower score to checkmates that take more moves, we make sure that the bot will
         # always look for the mate as soon as possible
-        return MATE_SCORE+curr_search_depth if own_side_won else -(MATE_SCORE + curr_search_depth)
+        return MATE_SCORE+curr_search_depth if white_won else -(MATE_SCORE + curr_search_depth)
 
     if board.is_stalemate() or board.is_insufficient_material():
         return 0
@@ -126,18 +135,22 @@ def evaluate_board_position(board: chess.Board, positive_side: chess.Color, curr
     # material count with bitboards
     score = 0
     for piece_type, value in PIECE_VALUES.items():
-        own_count = len(board.pieces(piece_type, positive_side))
-        opp_count = len(board.pieces(piece_type, not positive_side))
+        own_count = len(board.pieces(piece_type, chess.WHITE))
+        opp_count = len(board.pieces(piece_type, chess.BLACK))
         score += (own_count - opp_count) * value
 
-    score += _side_activity_and_hanging_score(board, positive_side)
-    score -= _side_activity_and_hanging_score(board, not positive_side)
+    score += _side_activity_and_hanging_score(board, chess.WHITE)
+    score -= _side_activity_and_hanging_score(board, chess.BLACK)
 
     return score
 
 
 # most valuable victim, least valuable attacker based sorting of the moves
-def mvv_lva_score(board: chess.Board, move: chess.Move):
+def mvv_lva_score(board: chess.Board, move: chess.Move, tt_best_move: chess.Move = None):
+    # always favor the best move from the transposition table
+    if move == tt_best_move:
+        return 1e5
+
     move_score = 0
 
     if board.is_capture(move):
@@ -155,6 +168,7 @@ def mvv_lva_score(board: chess.Board, move: chess.Move):
 def find_best_move(
     board: chess.Board, 
     depth: int,
+    transposition_table: dict = {},
     settings: dict = DEFAULT_SETTINGS,
 ) -> chess.Move|None:
     book_move = get_book_move(board)
@@ -163,10 +177,14 @@ def find_best_move(
             print("info string Responded with book move", flush=True)   
         return book_move
 
+    # heuristic cleanup, TODO: only clear certain entries perhaps, maybe based on their age (oldest ones are removed, or elements from >= k moves ago are removed)?
+    if len(transposition_table) > 250e3:
+        transposition_table.clear()
+
     # if we always want to pick the best move, we need to remove the relaxation on alpha beta pruning
     score_margin = settings['score_margin'] if settings['non_deterministic_moves'] else 0
 
-    computer_side = board.turn
+    # computer_side = board.turn
     legal_moves = sorted(board.legal_moves, key=lambda move: mvv_lva_score(board, move), reverse=True)
     best_move = None
     best_score = -float('inf')
@@ -174,9 +192,16 @@ def find_best_move(
     moves = list(legal_moves)
     move_scores = np.full((len(moves),), -np.inf, dtype=np.float32)
 
+    # this is pre-checked here because as soon as board.push(move) is ran the turn switches
+    is_white = board.turn == chess.WHITE
+
     for idx, move in enumerate(legal_moves):
         board.push(move)
-        eval_score = minimax(board, depth-1, computer_side, alpha = best_score - score_margin)
+        if is_white:
+            eval_score = minimax(board, depth-1, transposition_table, alpha = best_score - score_margin)
+        else:
+            eval_score = -minimax(board, depth-1, transposition_table, beta = -best_score + score_margin)
+
         board.pop()
 
         move_scores[idx] = eval_score
@@ -189,6 +214,17 @@ def find_best_move(
     if not settings['non_deterministic_moves']:
         return best_move
 
+    return select_move_softmax(moves, move_scores, best_score, score_margin, settings)
+
+
+def select_move_softmax(
+    moves: list[chess.Move], 
+    move_scores: np.ndarray, 
+    best_score: float, 
+    score_margin: float, 
+    settings: dict
+):
+    """ Randomly selects a move between the best ones in 'moves' using softmax to give higher probability to moves with higher scores  """
     # last indices correspond to the top moves
     threshold = best_score - score_margin if np.isfinite(best_score) else -np.inf
     kept_mask = move_scores >= threshold
@@ -204,7 +240,7 @@ def find_best_move(
         print(
             f"info string kept: {len(kept_moves)}\n"
             f"info string scores: {np.round(kept_scores, 2)}\n"
-            f"info string probs: {np.round(probs, 2)}\n",
+            f"info string probs: {np.round(probs, 2)}\n"
             f"info string picked best move: {kept_scores[selected_idx] == best_score}\n",
             flush=True,
         )
@@ -212,59 +248,106 @@ def find_best_move(
     return selected_move
 
 
-
-
-
-
+# TODO: refactor this function, it's too long
 def minimax(
     board: chess.Board, 
     depth: int, 
-    computer_side: chess.Color,
+    transposition_table: dict = {},
     alpha: float = -float('inf'),
     beta: float = float('inf')
 ) -> float:  
 
     if board.is_repetition(2):
         return 0
+
+    alpha_original = alpha
+    beta_original = beta
+    
+    zobrist_key = chess.polyglot.zobrist_hash(board)
+
+    # check the transposition table
+    tt_best_move = None
+    tt_entry = transposition_table.get(zobrist_key)
+    if tt_entry is not None:
+        cached_score, cached_depth, flag, tt_best_move = tt_entry
+
+        # the cached score is only valid if it's obtained from a depth >= equal to the one at which we're trying to evaluate
+        if cached_depth >= depth:
+            if flag == StateValueFlag.EXACT:
+                return cached_score
+
+            elif flag == StateValueFlag.LOWERBOUND:
+                alpha = max(alpha, cached_score)
+
+            else: # flag is upper bound
+                beta = min(beta, cached_score)
+
+            
+            if alpha >= beta:
+                return cached_score
+
     
     if depth == 0 or board.is_game_over():
         # we always reurn the heuristic evaluation from the computer's POV.
-        return evaluate_board_position(board, computer_side, curr_search_depth=depth)
+        return evaluate_board_position(board, curr_search_depth=depth)
 
-    # the computer will always try to maximize its score, its opponent will always try to minimize the computer's score
-    is_maximizing_side = (board.turn == computer_side)
+    best_val = None
+    best_move = None
 
-    # computer's turn: we try to maximize the score
-    if is_maximizing_side:
+    # white's turn: we try to maximize the score
+    if board.turn == chess.WHITE:
         maxEval = -float('inf')
-        legal_moves = board.legal_moves if depth == 1 else sorted(board.legal_moves, key=lambda move: mvv_lva_score(board, move), reverse=True)
+        legal_moves = board.legal_moves if depth == 1 else sorted(board.legal_moves, key=lambda move: mvv_lva_score(board, move, tt_best_move), reverse=True)
 
         for move in legal_moves:
             board.push(move)
-            eval = minimax(board, depth-1, computer_side, alpha, beta)
+            eval = minimax(board, depth-1, transposition_table, alpha, beta)
             board.pop()
 
-            maxEval = max(maxEval, eval)
+            if eval > maxEval:
+                best_move = move
+                maxEval = eval
 
             alpha = max(alpha, eval)
             if beta <= alpha:
                 break
 
-        return maxEval
+        best_val = maxEval
 
-    # not the computer's turn, the opponent will try to minimize the computer's score
+
+    # black's turn, we try to minimize the score
     else:
         minEval = float('inf')
+        legal_moves = board.legal_moves if depth == 1 else sorted(board.legal_moves, key=lambda move: mvv_lva_score(board, move, tt_best_move), reverse=True)
 
-        for move in board.legal_moves:
+        for move in legal_moves:
             board.push(move)
-            eval = minimax(board, depth-1, computer_side, alpha, beta)
+            eval = minimax(board, depth-1, transposition_table, alpha, beta)
             board.pop()
             
-            minEval = min(minEval, eval)
-            
+            if eval < minEval:
+                best_move = move
+                minEval = eval
+
             beta = min(beta, eval)
             if beta <= alpha:
                 break
 
-        return minEval
+        best_val = minEval
+
+
+    # if the transposition table doesn't have the current position or the current position is evaluated
+    # at a higher depth we insert/overwrite the entry in the table
+    if tt_entry is None or depth >= tt_entry[1]:
+        flag = None
+        if best_val <= alpha_original:
+            flag = StateValueFlag.UPPERBOUND
+        elif best_val >= beta_original:
+            flag = StateValueFlag.LOWERBOUND
+        else:
+            flag = StateValueFlag.EXACT
+
+        transposition_table[zobrist_key] = (best_val, depth, flag, best_move)
+
+
+    return best_val

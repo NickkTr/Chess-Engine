@@ -39,6 +39,7 @@ def main():
 
     board = chess.Board()
     engine_settings = load_engine_settings()
+    transp_table = {}
 
     for raw_line in sys.stdin:
         tokens = raw_line.strip().split()
@@ -86,7 +87,7 @@ def main():
 
         elif cmd == "go":
             depth = int(tokens[tokens.index("depth") + 1]) if "depth" in tokens else 4
-            best_move = find_best_move(board, depth=depth, settings=engine_settings)
+            best_move = find_best_move(board, depth=depth, transposition_table=transp_table, settings=engine_settings)
             move_str = best_move.uci() if best_move else "0000"
             print(f"bestmove {move_str}", flush=True)
 

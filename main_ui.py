@@ -1,6 +1,8 @@
 import pygame
 import chess
 import sys
+import time
+
 from board_ui import BoardUI
 from engine import find_best_move, load_engine_settings
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -42,6 +44,21 @@ def load_resources(scr_size: tuple[int,int]):
     return pieces_imgs
 
 
+def find_best_move_parallel_wrapper(
+    board: chess.Board, 
+    depth: int, 
+    transposition_table: dict, 
+    settings: dict
+):
+    """ 
+    A simple wrapper for the engine's find_best_move function that also returns the updated transposition table.
+    This is made as to be called on a different process, where memory space is copied. This way, the changes made
+    inside the parallel process are carried back to the original ones, and the transposition table can be
+    carried across many different moves. 
+    """
+    best_move = find_best_move(board, depth, transposition_table, settings)
+    return best_move, transposition_table
+
 
 def main():
     W,H = 600, 600
@@ -68,6 +85,10 @@ def main():
     
     clock = pygame.time.Clock()
 
+    transp_table = {}
+
+    start_compute_move_time = None
+
     while True:
 
         for event in pygame.event.get():
@@ -93,15 +114,21 @@ def main():
         # Get the move if the AI thread is done calculating it
         if not board.is_game_over() and board.turn == AI_COLOR:
             if ai_future is None:
-                ai_future = executor.submit(find_best_move, board.copy(), depth=4, settings=engine_settings)
+                ai_future = executor.submit(find_best_move_parallel_wrapper, board.copy(), depth=4, transposition_table=transp_table, settings=engine_settings)
+                start_compute_move_time = time.time_ns()
 
             elif ai_future.done():
-                best_move = ai_future.result()
+                end_time = time.time_ns()
+                elapsed_seconds = (end_time - start_compute_move_time) * 1e-9
+                print(f"Time to compute move: {elapsed_seconds:.2f} s")
+
+                best_move, transp_table = ai_future.result()
                 if best_move is not None:
                     board.push(best_move)
                     should_render = True
 
                 ai_future = None
+                print(f"transposition table size: {len(transp_table)}\n")
 
         if not should_render:
             continue
