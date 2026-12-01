@@ -4,7 +4,7 @@ import sys
 import time
 
 from board_ui import BoardUI
-from engine import find_best_move, load_engine_settings
+from engine import find_best_move, load_engine_settings, find_best_move_time_limited
 from concurrent.futures import Future, ProcessPoolExecutor
 
 def load_resources(scr_size: tuple[int,int]):
@@ -56,7 +56,7 @@ def find_best_move_parallel_wrapper(
     inside the parallel process are carried back to the original ones, and the transposition table can be
     carried across many different moves. 
     """
-    best_move = find_best_move(board, depth, transposition_table, settings)
+    best_move = find_best_move_time_limited(board, depth, 2.0, transposition_table, settings)
     return best_move, transposition_table
 
 

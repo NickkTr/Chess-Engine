@@ -1,18 +1,37 @@
 import chess
 import chess.polyglot
 import numpy as np
-from utils import softmax
+import time
 import json
 import os
 import sys
-from enum import Enum
 
+from utils import softmax
+from enum import Enum
+from dataclasses import dataclass
 
 
 class StateValueFlag(Enum):
     EXACT = 0
     LOWERBOUND = 1
     UPPERBOUND = 2
+
+
+class SearchTimeout(Exception):
+    pass
+
+
+@dataclass
+class SearchLimiter:
+    deadline: float     # time of deadline until the search ends
+    nodes: int = 0
+
+    def check(self) -> None:
+        self.nodes += 1
+        # Bitmask check every 256 nodes avoids calling perf_counter() too often
+        if self.nodes % 256 == 0 and time.perf_counter() >= self.deadline:
+            raise SearchTimeout()
+
 
 
 PIECE_VALUES = {
@@ -165,11 +184,52 @@ def mvv_lva_score(board: chess.Board, move: chess.Move, tt_best_move: chess.Move
     return move_score
 
 
+def find_best_move_time_limited(
+    board: chess.Board,
+    max_depth: int, 
+    time_limit_sec: float,
+    transposition_table: dict|None = None,
+    settings: dict = DEFAULT_SETTINGS,
+) -> chess.Move|None:
+    """
+    Finds the best move that can possibly be computed in 'time_limit_sec' seconds. Uses iterative deepening. 
+    """
+    # avoid running the whole loop if find_best_move already works fine
+    book_move = get_book_move(board)
+    if book_move is not None:
+        if settings['verbose']:
+            print("info string Responded with book move", flush=True)   
+        return book_move
+
+    if transposition_table is None:
+        transposition_table = {}
+
+    best_move = None
+    
+    start_time = time.perf_counter()
+    limiter = SearchLimiter(deadline=start_time + time_limit_sec - 0.05) # 0.05 is for the timeout to actually be processed and for the python overhead
+
+    for depth in range(1, max_depth+1):
+        try:
+            active_limiter = limiter if depth != 1 else None
+            best_move = find_best_move(board, depth, transposition_table, settings, active_limiter)
+        except SearchTimeout:
+            if settings['verbose']:
+                print(f"info string time is over, depth reached: {depth - 1}", flush=True)
+            
+            break
+
+
+    return best_move
+
+
+
 def find_best_move(
     board: chess.Board, 
     depth: int,
-    transposition_table: dict = {},
+    transposition_table: dict|None = None,
     settings: dict = DEFAULT_SETTINGS,
+    limiter: SearchLimiter|None = None,
 ) -> chess.Move|None:
     book_move = get_book_move(board)
     if book_move is not None:
@@ -177,17 +237,34 @@ def find_best_move(
             print("info string Responded with book move", flush=True)   
         return book_move
 
+    if transposition_table is None:
+        transposition_table = {}
+
     # heuristic cleanup, TODO: only clear certain entries perhaps, maybe based on their age (oldest ones are removed, or elements from >= k moves ago are removed)?
     if len(transposition_table) > 250e3:
         transposition_table.clear()
 
     # if we always want to pick the best move, we need to remove the relaxation on alpha beta pruning
     score_margin = settings['score_margin'] if settings['non_deterministic_moves'] else 0
-
-    # computer_side = board.turn
-    legal_moves = sorted(board.legal_moves, key=lambda move: mvv_lva_score(board, move), reverse=True)
     best_move = None
     best_score = -float('inf')
+
+    # check for the zobrist key, if a best move was found (even if with a lower depth), it's gonna be checked first before the others
+    tt_best_move = None
+    zobrist_key = chess.polyglot.zobrist_hash(board)
+    tt_entry = transposition_table.get(zobrist_key)
+    if tt_entry is not None:
+        tt_score, tt_depth, flag, tt_best_move = tt_entry
+
+        # if the depth is >= the one we are asking to evaluate at, we already found the best move for this position previously,
+        # no need to recompute it
+        if tt_depth >= depth:
+            best_score  = tt_entry
+            return tt_best_move
+
+    # computer_side = board.turn
+    legal_moves = sorted(board.legal_moves, key=lambda move: mvv_lva_score(board, move, tt_best_move), reverse=True)
+
 
     moves = list(legal_moves)
     move_scores = np.full((len(moves),), -np.inf, dtype=np.float32)
@@ -197,18 +274,26 @@ def find_best_move(
 
     for idx, move in enumerate(legal_moves):
         board.push(move)
-        if is_white:
-            eval_score = minimax(board, depth-1, transposition_table, alpha = best_score - score_margin)
-        else:
-            eval_score = -minimax(board, depth-1, transposition_table, beta = -best_score + score_margin)
+        try:
+            if is_white:
+                eval_score = minimax(board, depth-1, transposition_table, alpha = best_score - score_margin, limiter=limiter)
+            else:
+                eval_score = -minimax(board, depth-1, transposition_table, beta = -best_score + score_margin, limiter=limiter)
+        finally:
+            board.pop()
 
-        board.pop()
 
         move_scores[idx] = eval_score
 
         if eval_score > best_score:
             best_score = eval_score
             best_move = move
+
+
+    # add or update the move and its score in the transposition table
+    if tt_entry is None or depth >= tt_entry[1]:
+        transposition_table[zobrist_key] = (best_score, depth, StateValueFlag.EXACT, best_move)
+
 
     # skip the move selections step if the settings always require the best move 
     if not settings['non_deterministic_moves']:
@@ -252,13 +337,20 @@ def select_move_softmax(
 def minimax(
     board: chess.Board, 
     depth: int, 
-    transposition_table: dict = {},
+    transposition_table: dict|None = None,
     alpha: float = -float('inf'),
-    beta: float = float('inf')
+    beta: float = float('inf'),
+    limiter: SearchLimiter|None = None
 ) -> float:  
 
     if board.is_repetition(2):
         return 0
+
+    if limiter is not None:
+        limiter.check()
+
+    if transposition_table is None:
+        transposition_table = {}
 
     alpha_original = alpha
     beta_original = beta
@@ -301,8 +393,12 @@ def minimax(
 
         for move in legal_moves:
             board.push(move)
-            eval = minimax(board, depth-1, transposition_table, alpha, beta)
-            board.pop()
+            try:
+                eval = minimax(board, depth-1, transposition_table, alpha, beta, limiter)
+            finally:
+                board.pop()
+            
+            # board.pop()
 
             if eval > maxEval:
                 best_move = move
@@ -322,8 +418,11 @@ def minimax(
 
         for move in legal_moves:
             board.push(move)
-            eval = minimax(board, depth-1, transposition_table, alpha, beta)
-            board.pop()
+            try:
+                eval = minimax(board, depth-1, transposition_table, alpha, beta, limiter)
+            finally:
+                board.pop()
+            # board.pop()
             
             if eval < minEval:
                 best_move = move
